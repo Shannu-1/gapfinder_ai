@@ -16,12 +16,41 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(APP_DIR, 'gapfinder.db')
 st.set_page_config(page_title='GapFinder AI', page_icon='🎯', layout='wide')
 
-# ---------- Persistence ----------
+# ---------- Persistence / accounts ----------
 def db():
     c = sqlite3.connect(DB_PATH)
-    c.execute('CREATE TABLE IF NOT EXISTS attempts (id INTEGER PRIMARY KEY, created TEXT, topic TEXT, score INTEGER, total INTEGER, detail TEXT)')
-    c.execute('CREATE TABLE IF NOT EXISTS documents (id INTEGER PRIMARY KEY, created TEXT, name TEXT, category TEXT, text_hash TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS attempts (id INTEGER PRIMARY KEY, user_id INTEGER, created TEXT, topic TEXT, score INTEGER, total INTEGER, detail TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS documents (id INTEGER PRIMARY KEY, user_id INTEGER, created TEXT, name TEXT, category TEXT, text_hash TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS document_chunks (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, document_id INTEGER, name TEXT, category TEXT, page TEXT, text TEXT, topic TEXT, chunk INTEGER)')
+    # Migrate older demo DBs if columns were created before account support.
+    for table, column, definition in [('attempts','user_id','INTEGER'), ('documents','user_id','INTEGER')]:
+        existing=[row[1] for row in c.execute(f'PRAGMA table_info({table})').fetchall()]
+        if column not in existing:
+            c.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
     c.commit(); return c
+
+def password_hash(password):
+    salt=os.urandom(16).hex()
+    digest=hashlib.pbkdf2_hmac('sha256',password.encode('utf-8'),bytes.fromhex(salt),200000).hex()
+    return f'{salt}:{digest}'
+
+def password_matches(password, stored):
+    try:
+        salt, expected=stored.split(':',1)
+        actual=hashlib.pbkdf2_hmac('sha256',password.encode('utf-8'),bytes.fromhex(salt),200000).hex()
+        return hashlib.compare_digest(actual,expected)
+    except Exception:
+        return False
+
+def load_user_gap(user_id):
+    c=db(); row=c.execute('SELECT detail FROM attempts WHERE user_id=? ORDER BY id DESC LIMIT 1',(user_id,)).fetchone(); c.close()
+    try: return json.loads(row[0]) if row and row[0] else {}
+    except Exception: return {}
+
+def load_user_docs(user_id):
+    c=db(); rows=c.execute('SELECT name,category,page,text,topic,chunk FROM document_chunks WHERE user_id=? ORDER BY id',(user_id,)).fetchall(); c.close()
+    return [{'name':r[0],'category':r[1],'page':r[2],'text':r[3],'topic':r[4],'chunk':r[5]} for r in rows]
 
 # ---------- Text ingestion / retrieval ----------
 def extract_text(upload):
@@ -124,39 +153,64 @@ def generated_quiz(docs, n=8):
     return q
 
 # ---------- Session setup ----------
-for key,default in [('docs',[]),('quiz',[]),('quiz_answers',{}),('quiz_submitted',False),('gap',{}),('revision_plan',[]),('login',False),('user','Student')]:
+for key,default in [('docs',[]),('quiz',[]),('quiz_answers',{}),('quiz_submitted',False),('gap',{}),('revision_plan',[]),('login',False),('user',''),('user_id',None)]:
     if key not in st.session_state: st.session_state[key]=default
 
-# ---------- Sidebar ----------
+# ---------- Sidebar / Authentication ----------
 with st.sidebar:
     st.title('🎯 GapFinder AI')
     st.caption('Diagnostic Study Assistant')
     st.divider()
-    st.subheader('Demo Login')
-    if not st.session_state.login:
-        email=st.text_input('Email',value='student@demo.com')
-        password=st.text_input('Password',value='demo123',type='password')
-        if st.button('Login',use_container_width=True):
-            if email=='student@demo.com' and password=='demo123':
-                st.session_state.login=True; st.session_state.user='Demo Student'; st.rerun()
-            else: st.error('Use student@demo.com / demo123')
-    else:
-        st.success('Logged in as Demo Student')
-        if st.button('Logout'): st.session_state.login=False; st.rerun()
+    if st.session_state.login:
+        st.success(f"Logged in: {st.session_state.user}")
+        if st.button('Logout', use_container_width=True):
+            for key in ['docs','quiz','quiz_answers','quiz_submitted','gap','revision_plan','login','user','user_id']:
+                st.session_state.pop(key, None)
+            st.rerun()
     st.divider()
     st.subheader('AI Configuration')
     st.session_state.api_key=st.text_input('Gemini API key (optional)',type='password',help='Without a key, retrieval and offline quiz features still work.')
-    st.caption('🔒 Files are processed locally in this prototype. Gemini is used only if you enter a key.')
+    st.caption('🔒 Documents are processed locally in this prototype. Gemini is used only if you enter a key.')
     nav=st.radio('Navigate',['Dashboard','Upload Materials','Diagnostic Quiz','Gap Report','Revision Plan','Grounded Tutor'],label_visibility='collapsed')
 
-# ---------- Access ----------
 if not st.session_state.login:
     st.title('Welcome to GapFinder AI')
     st.markdown('### Find what you don’t know—before exam day.')
-    st.info('Demo credentials: **student@demo.com** / **demo123**')
-    st.markdown('Upload your syllabus and study materials, take a diagnostic, discover weak topics, and get a focused revision plan.')
+    login_tab, signup_tab = st.tabs(['Login', 'Create account'])
+    with login_tab:
+        login_email=st.text_input('Email',key='login_email')
+        login_password=st.text_input('Password',type='password',key='login_password')
+        if st.button('Login',type='primary',key='login_button'):
+            c=db(); row=c.execute('SELECT id,name,password_hash FROM users WHERE email=?',(login_email.strip().lower(),)).fetchone(); c.close()
+            if row and password_matches(login_password,row[2]):
+                st.session_state.login=True; st.session_state.user=row[1]; st.session_state.user_id=row[0]
+                for key,default in [('docs',load_user_docs(row[0])),('quiz',[]),('quiz_answers',{}),('quiz_submitted',False),('gap',load_user_gap(row[0])),('revision_plan',[])]: st.session_state[key]=default
+                st.rerun()
+            else: st.error('Incorrect email or password. If you are new, create an account.')
+    with signup_tab:
+        signup_name=st.text_input('Full name',key='signup_name')
+        signup_email=st.text_input('Email address',key='signup_email')
+        signup_password=st.text_input('Password (minimum 6 characters)',type='password',key='signup_password')
+        signup_confirm=st.text_input('Confirm password',type='password',key='signup_confirm')
+        if st.button('Create account',type='primary',key='signup_button'):
+            name=signup_name.strip(); email=signup_email.strip().lower(); pw=signup_password
+            if not name or not email or not pw: st.error('Please fill all fields.')
+            elif len(pw)<6: st.error('Password must be at least 6 characters.')
+            elif pw!=signup_confirm: st.error('Passwords do not match.')
+            else:
+                try:
+                    c=db(); c.execute('INSERT INTO users(name,email,password_hash,created) VALUES(?,?,?,?)',(name,email,password_hash(pw),datetime.now().isoformat())); c.commit()
+                    row=c.execute('SELECT id FROM users WHERE email=?',(email,)).fetchone(); c.close()
+                    st.session_state.login=True; st.session_state.user=name; st.session_state.user_id=row[0]
+                    for key,default in [('docs',[]),('quiz',[]),('quiz_answers',{}),('quiz_submitted',False),('gap',{}),('revision_plan',[])]: st.session_state[key]=default
+                    st.success('Account created!'); st.rerun()
+                except sqlite3.IntegrityError: st.error('This email is already registered. Try logging in.')
+    st.info('Create a personal account to keep your study session separate from other students.')
     st.stop()
 
+# ---------- Access ----------
+if not st.session_state.login:
+    st.stop()
 
 # ---------- Pages ----------
 if nav=='Dashboard':
@@ -164,7 +218,7 @@ if nav=='Dashboard':
     st.caption('Your preparation, diagnosed and improved.')
     total=len(st.session_state.docs)
     attempts=0; avg=0; latest=[]
-    c=db(); rows=c.execute('SELECT topic,score,total,created FROM attempts ORDER BY id DESC').fetchall(); c.close()
+    c=db(); rows=c.execute('SELECT topic,score,total,created FROM attempts WHERE user_id=? ORDER BY id DESC',(st.session_state.user_id,)).fetchall(); c.close()
     if rows:
         attempts=len(rows); avg=round(sum(r[1]/max(1,r[2])*100 for r in rows)/len(rows))
     a,b,d=st.columns(3)
@@ -193,16 +247,21 @@ elif nav=='Upload Materials':
         for f in uploads:
             txt=extract_text(f)
             if not txt.strip(): st.warning(f'No text extracted from {f.name}'); continue
+            c=db(); c.execute('INSERT INTO documents(user_id,created,name,category,text_hash) VALUES(?,?,?,?,?)',(st.session_state.user_id,datetime.now().isoformat(),f.name,category,hashlib.sha256(txt.encode()).hexdigest())); document_id=c.execute('SELECT last_insert_rowid()').fetchone()[0]
             for i,ch in enumerate(chunks(txt)):
                 page_match=re.search(r'\[PAGE (\d+)\]',ch)
-                newdocs.append({'name':f.name,'category':category,'page':page_match.group(1) if page_match else 'N/A','text':ch,'topic':guess_topic(ch),'chunk':i})
-            c=db(); c.execute('INSERT INTO documents(created,name,category,text_hash) VALUES(?,?,?,?)',(datetime.now().isoformat(),f.name,category,hashlib.sha256(txt.encode()).hexdigest())); c.commit(); c.close()
+                doc_chunk={'name':f.name,'category':category,'page':page_match.group(1) if page_match else 'N/A','text':ch,'topic':guess_topic(ch),'chunk':i}
+                newdocs.append(doc_chunk)
+                c.execute('INSERT INTO document_chunks(user_id,document_id,name,category,page,text,topic,chunk) VALUES(?,?,?,?,?,?,?,?)',(st.session_state.user_id,document_id,doc_chunk['name'],doc_chunk['category'],doc_chunk['page'],doc_chunk['text'],doc_chunk['topic'],doc_chunk['chunk']))
+            c.commit(); c.close()
         st.session_state.docs.extend(newdocs)
         st.success(f'Processed {len(uploads)} file(s), extracted {len(newdocs)} searchable chunks.')
     if st.session_state.docs:
         st.markdown('### Indexed source chunks')
         st.dataframe([{'File':d['name'],'Category':d['category'],'Page':d['page'],'Topic guess':d['topic'],'Characters':len(d['text'])} for d in st.session_state.docs],use_container_width=True)
-        if st.button('Clear materials'): st.session_state.docs=[]; st.session_state.quiz=[]; st.session_state.gap={}; st.rerun()
+        if st.button('Clear materials'):
+            st.session_state.docs=[]; st.session_state.quiz=[]; st.session_state.gap={}
+            c=db(); c.execute('DELETE FROM document_chunks WHERE user_id=?',(st.session_state.user_id,)); c.execute('DELETE FROM documents WHERE user_id=?',(st.session_state.user_id,)); c.commit(); c.close(); st.rerun()
 
 elif nav=='Diagnostic Quiz':
     st.title('📝 Diagnostic Assessment')
@@ -235,7 +294,7 @@ elif nav=='Diagnostic Quiz':
                 tier='Weak' if pct<50 else ('Medium' if pct<75 else 'Strong')
                 gap[topic]={'score':pct,'tier':tier,'correct':v['correct'],'total':v['total'],'reasons':v['mistakes'][:3]}
             st.session_state.gap=gap
-            c=db(); c.execute('INSERT INTO attempts(created,topic,score,total,detail) VALUES(?,?,?,?,?)',(datetime.now().isoformat(),'Overall',score,len(st.session_state.quiz),json.dumps(gap))); c.commit(); c.close()
+            c=db(); c.execute('INSERT INTO attempts(user_id,created,topic,score,total,detail) VALUES(?,?,?,?,?,?)',(st.session_state.user_id,datetime.now().isoformat(),'Overall',score,len(st.session_state.quiz),json.dumps(gap))); c.commit(); c.close()
             st.success(f'Diagnostic submitted: {score}/{len(st.session_state.quiz)} ({round(score/len(st.session_state.quiz)*100)}%)')
             for i,q in enumerate(st.session_state.quiz):
                 ok=st.session_state.quiz_answers.get(i)==q['answer']
